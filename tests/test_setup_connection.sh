@@ -198,4 +198,18 @@ assert_equals "initial" "$PGPASSWORD" "PGPASSWORD should NOT be updated (prompt 
 # Since PGPASSWORD is "initial" (not empty), no socket switch
 assert_equals "localhost" "$DB_HOST" "DB_HOST should remain localhost"
 
+# Test Case 12: Interactive Password with Spaces and Backslashes
+echo "Test Case 12: Interactive Password with Spaces and Backslashes"
+PROFILES_HOST=("localhost")
+PROFILES_DATA_DIR=("/var/run/postgresql")
+IDX=0
+export TEST_INTERACTIVE=true
+unset TARGET_PROFILE_IDX
+unset PGPASSWORD
+
+SPECIAL_PASS='  pass\with\slashes and spaces  '
+setup_connection <<< "$SPECIAL_PASS"
+
+assert_equals "$SPECIAL_PASS" "$PGPASSWORD" "PGPASSWORD should preserve spaces and backslashes"
+
 echo "All setup_connection tests passed!"

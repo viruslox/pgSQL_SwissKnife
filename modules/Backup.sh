@@ -6,77 +6,88 @@ REQUIRE_CONFIG=true
 source "$(dirname "${BASH_SOURCE[0]}")/common.sh"
 load_config
 
-DEFAULT_RETENTION_DAYS=30
-DEFAULT_MIN_COPIES=5
+DEFAULT_RETENTION_DAYS="${RETENTION_DAYS:-30}"
+DEFAULT_MIN_COPIES="${MIN_COPIES:-5}"
+
+# Profile Selection (before tool resolution so profile-specific PG bin path is honored)
+select_profile "Select Instance for Backup" || exit 1
+if declare -F apply_profile_bin_path >/dev/null; then
+    apply_profile_bin_path "$IDX"
+fi
 
 require_tools psql pg_dump xargs || exit 1
 resolve_tool gzip || true
 
-# Profile Selection
-select_profile "Select Instance for Backup" || exit 1
-
 PROFILE_NAME="${PROFILES_NAME[$IDX]}"
-SAFE_NAME=$(echo "$PROFILE_NAME" | tr -cd '[:alnum:]')
+SAFE_NAME="$(printf '%s' "$PROFILE_NAME" | tr -cd '[:alnum:]')"
 
 if [[ -z "$SAFE_NAME" ]]; then
-    echo "[ERR]: Invalid profile name '$PROFILE_NAME'. Resulted in empty safe name."
+    echo "[ERR]: Invalid profile name '$PROFILE_NAME'. Resulted in empty safe name." >&2
     exit 1
 fi
 
 setup_connection
 
 # Directory Setup: Use a subfolder for this specific profile
-if [[ -z "$SUITE_DIR" ]]; then
-    echo "[ERR]: SUITE_DIR is not set."
+if [[ -z "${SUITE_DIR:-}" ]]; then
+    echo "[ERR]: SUITE_DIR is not set." >&2
     exit 1
 fi
 
 # Resolve SUITE_DIR to absolute path safely
 ABS_SUITE_DIR="$(cd "${SUITE_DIR}" 2>/dev/null && pwd)"
 if [[ -z "$ABS_SUITE_DIR" ]]; then
-    echo "[ERR]: Could not resolve SUITE_DIR ('$SUITE_DIR') to an absolute path."
+    echo "[ERR]: Could not resolve SUITE_DIR ('$SUITE_DIR') to an absolute path." >&2
     exit 1
 fi
+
+# Ensure all created directories and files (dumps, logs) have restricted permissions
+umask 077
 
 BACKUP_ROOT="${ABS_SUITE_DIR}/backups"
-
-# Prevent Path Traversal: Ensure BACKUP_ROOT is absolute
-if [[ "$BACKUP_ROOT" != /* ]]; then
-    echo "[ERR]: Path traversal detected. BACKUP_ROOT must be absolute: $BACKUP_ROOT"
-    exit 1
-fi
-
 BACKUP_DIR="${BACKUP_ROOT}/${SAFE_NAME}"
-mkdir -p "$BACKUP_DIR"
+LOGS_DIR="${ABS_SUITE_DIR}/logs"
+mkdir -p "$BACKUP_DIR" "$LOGS_DIR"
 
-TIMESTAMP=$(date +%Y%m%d_%H%M)
-
+TIMESTAMP="$(date +%Y%m%d_%H%M)"
 
 echo "=== Starting Backup Strategy: $PROFILE_NAME ==="
 echo "Target Dir: $BACKUP_DIR"
 
-# Ensure all created files (dumps, logs) have restricted permissions
-umask 077
-
 # --- Database Discovery ---
-DB_LIST=$(get_database_list) || exit 1
+DB_LIST="$(get_database_list)" || exit 1
 
-export SUITE_DIR SAFE_NAME TIMESTAMP BACKUP_DIR BIN_GZIP BIN_PG_DUMP DB_HOST DB_PORT DB_USER PGPASSWORD
+export ABS_SUITE_DIR LOGS_DIR SAFE_NAME TIMESTAMP BACKUP_DIR BIN_GZIP BIN_PG_DUMP DB_HOST DB_PORT DB_USER PGPASSWORD
+
+safe_db_filename() {
+    local DB="$1"
+    local SAFE_DB
+    SAFE_DB="$(printf '%s' "$DB" | tr -cd '[:alnum:]_-')"
+    if [[ -z "$SAFE_DB" ]]; then
+        SAFE_DB="db_$(printf '%s' "$DB" | cksum | awk '{print $1}')"
+    elif [[ "$SAFE_DB" != "$DB" ]]; then
+        SAFE_DB="${SAFE_DB}_$(printf '%s' "$DB" | cksum | awk '{print $1}')"
+    fi
+    printf '%s' "$SAFE_DB"
+}
+export -f safe_db_filename
 
 perform_backup() {
     local DB="$1"
-    # Sanitize DB name to prevent path traversal
-    local SAFE_DB=$(echo "$DB" | tr -cd '[:alnum:]_-')
+    [[ -z "$DB" ]] && return 0
 
-    local LOG_FILE="${SUITE_DIR}/logs/${SAFE_NAME}_${TIMESTAMP}_${SAFE_DB}.log"
+    local SAFE_DB
+    SAFE_DB="$(safe_db_filename "$DB")"
+
+    local LOG_FILE="${LOGS_DIR}/${SAFE_NAME}_${TIMESTAMP}_${SAFE_DB}.log"
     local MSG="[INFO]: Dumping '$DB'... "
-    
-    # -Fp (Plain), -C (Create DB statement), --no-acl (optional, depends on needs)
+    local DUMP_FILE=""
     local DUMP_STATUS=0
-    if [[ -x "$BIN_GZIP" ]]; then
-        local DUMP_FILE="${BACKUP_DIR}/${TIMESTAMP}_${SAFE_DB}.sql.gz"
+
+    umask 077
+    if [[ -n "${BIN_GZIP:-}" && -x "$BIN_GZIP" ]]; then
+        DUMP_FILE="${BACKUP_DIR}/${TIMESTAMP}_${SAFE_DB}.sql.gz"
         "$BIN_PG_DUMP" -h "$DB_HOST" -p "$DB_PORT" -U "$DB_USER" -d "$DB" -Fp -C 2> "$LOG_FILE" | "$BIN_GZIP" > "$DUMP_FILE"
-        
         local P_STATUS=("${PIPESTATUS[@]}")
         if [[ ${P_STATUS[0]} -eq 0 && ${P_STATUS[1]} -eq 0 ]]; then
             DUMP_STATUS=0
@@ -84,44 +95,76 @@ perform_backup() {
             DUMP_STATUS=1
         fi
     else
-        local DUMP_FILE="${BACKUP_DIR}/${TIMESTAMP}_${SAFE_DB}.sql"
+        DUMP_FILE="${BACKUP_DIR}/${TIMESTAMP}_${SAFE_DB}.sql"
         "$BIN_PG_DUMP" -h "$DB_HOST" -p "$DB_PORT" -U "$DB_USER" -d "$DB" -Fp -C > "$DUMP_FILE" 2> "$LOG_FILE"
         DUMP_STATUS=$?
     fi
 
     if [[ $DUMP_STATUS -eq 0 ]]; then
         MSG+="Success."
-        rm "$LOG_FILE" # Remove log if successful
+        rm -f "$LOG_FILE"
+        echo "$MSG"
+        return 0
     else
+        # Remove empty/corrupt dump file so it does not pollute retention counts
+        rm -f "$DUMP_FILE"
         MSG+="FAILED. Check ${LOG_FILE}"
+        echo "$MSG" >&2
+        return 1
     fi
-    echo "$MSG"
 }
 export -f perform_backup
 
 # Run backups in parallel (auto-detect jobs)
-JOBS=$(nproc 2>/dev/null || echo 4)
-echo "$DB_LIST" | xargs -P "$JOBS" -I {} bash -c 'perform_backup "$@"' _ {}
+JOBS="$(nproc 2>/dev/null || echo 4)"
+BACKUP_FAILED=0
+if ! printf '%s\n' "$DB_LIST" | xargs -r -d '\n' -P "$JOBS" -I {} bash -c 'perform_backup "$@"' _ {}; then
+    BACKUP_FAILED=1
+fi
 
-echo "--- Checking Retention Policy ---"
+echo "--- Checking Retention Policy (Per-Database) ---"
 
-# Count existing backup files (compressed or sql)
-FILE_COUNT=$(find "$BACKUP_DIR" -type f -name "*.sql*" | wc -l)
+# Per-database retention: always keep at least DEFAULT_MIN_COPIES newest valid backups per DB,
+# and among older copies delete only those older than DEFAULT_RETENTION_DAYS.
+while IFS= read -r DB; do
+    [[ -z "$DB" ]] && continue
+    SAFE_DB="$(safe_db_filename "$DB")"
 
-if [[ "$FILE_COUNT" -gt "$DEFAULT_MIN_COPIES" ]]; then
-    echo "[INFO]: File count ($FILE_COUNT) > Min ($DEFAULT_MIN_COPIES). Processing cleanup..."
-    
-    # Delete files older than X days
-    # Note: We use -mtime. +30 means "more than 30 days ago"
-    CLEANED_COUNT=$(find "$BACKUP_DIR" -type f -name "*.sql*" -mtime +$DEFAULT_RETENTION_DAYS -print -delete | wc -l)
-    
-    if [[ "$CLEANED_COUNT" -gt 0 ]]; then
-        echo "[INFO]: Deleted $CLEANED_COUNT expired backup(s)."
-    else
-        echo "[INFO]: No expired backups found."
+    # List backup files for this database sorted newest-first by mtime/name
+    mapfile -t DB_FILES < <(
+        find "$BACKUP_DIR" -maxdepth 1 -type f \( -name "*_${SAFE_DB}.sql" -o -name "*_${SAFE_DB}.sql.gz" \) -printf '%T@ %p\n' 2>/dev/null \
+            | sort -rn \
+            | cut -d' ' -f2-
+    )
+
+    TOTAL_FILES=${#DB_FILES[@]}
+    if [[ "$TOTAL_FILES" -le "$DEFAULT_MIN_COPIES" ]]; then
+        echo "[SKIP]: '$DB' backups ($TOTAL_FILES) <= Min Limit ($DEFAULT_MIN_COPIES). No deletion."
+        continue
     fi
-else
-    echo "[SKIP]: Total backups ($FILE_COUNT) <= Min Limit ($DEFAULT_MIN_COPIES). No deletion."
+
+    echo "[INFO]: '$DB' backups ($TOTAL_FILES) > Min ($DEFAULT_MIN_COPIES). Checking expiration (>${DEFAULT_RETENTION_DAYS}d)..."
+    CLEANED_COUNT=0
+    for ((i = DEFAULT_MIN_COPIES; i < TOTAL_FILES; i++)); do
+        CANDIDATE="${DB_FILES[$i]}"
+        # Check if this excess candidate is older than DEFAULT_RETENTION_DAYS
+        if [[ -n "$(find "$CANDIDATE" -maxdepth 0 -mtime +"$DEFAULT_RETENTION_DAYS" -print 2>/dev/null)" ]]; then
+            if rm -f "$CANDIDATE"; then
+                CLEANED_COUNT=$((CLEANED_COUNT + 1))
+            fi
+        fi
+    done
+
+    if [[ "$CLEANED_COUNT" -gt 0 ]]; then
+        echo "[INFO]: Deleted $CLEANED_COUNT expired backup(s) for '$DB'."
+    else
+        echo "[INFO]: No expired backups found for '$DB'."
+    fi
+done <<< "$DB_LIST"
+
+if [[ "$BACKUP_FAILED" -ne 0 ]]; then
+    echo "[ERR]: Backup procedure finished with one or more failures." >&2
+    exit 1
 fi
 
 echo "=== Backup Procedure Complete ==="

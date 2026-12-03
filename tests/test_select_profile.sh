@@ -210,6 +210,14 @@ else
     RET=1
 fi
 
+# Test Case 14b: Leading Zeros Octal Hazard (08)
+echo "Test Case 14b: Leading Zeros Octal Hazard (08)"
+unset IDX
+unset TARGET_PROFILE_IDX
+select_profile <<< "08" > /dev/null 2>&1
+res=$?
+assert_return "1" "$res" "Should return 1 gracefully for '08' without bash octal error"
+
 # Test Case 15: Input with Leading/Trailing Spaces
 echo "Test Case 15: Input with Leading/Trailing Spaces"
 unset IDX

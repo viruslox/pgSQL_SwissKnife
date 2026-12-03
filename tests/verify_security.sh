@@ -1,123 +1,207 @@
 #!/bin/bash
 
-# Test umask 077 effect
-test_umask() {
-    local test_file="tests/test_file"
-    rm -f "$test_file"
-    (umask 077 && touch "$test_file")
-    local perms=$(stat -c "%a" "$test_file")
-    if [ "$perms" == "600" ]; then
-        echo "[PASS]: umask 077 works as expected (600 for files)"
+# tests/verify_security.sh
+# End-to-end security & data-integrity verification against the REAL modules
+
+set -e
+
+REPO_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+TEST_DIR="$(mktemp -d)"
+trap 'rm -rf "$TEST_DIR"' EXIT
+
+# Prepare isolated suite copy
+mkdir -p "$TEST_DIR/suite/modules" "$TEST_DIR/suite/config" "$TEST_DIR/bin"
+cp -r "$REPO_DIR/modules/"* "$TEST_DIR/suite/modules/"
+chmod +x "$TEST_DIR/suite/modules/"*.sh
+
+export PATH="$TEST_DIR/bin:$PATH"
+
+get_perms() {
+    if stat -c "%a" "$1" >/dev/null 2>&1; then
+        stat -c "%a" "$1"
     else
-        echo "[FAIL]: umask 077 failed (perms: $perms)"
-        exit 1
+        stat -f "%Lp" "$1"
     fi
-    rm -f "$test_file"
 }
 
-# Verify Setup.sh save_config
+# 1. Verify Setup.sh save_config permissions (600)
 verify_setup_save_config() {
     echo "Verifying Setup.sh save_config..."
-    # Mock environment for Setup.sh
-    export SCRIPT_DIR="modules"
-    export CONFIG_FILE="tests/mock_config.conf"
-    rm -f "$CONFIG_FILE"
+    export SUITE_DIR="$TEST_DIR/suite"
+    export CONFIG_FILE="$TEST_DIR/suite/config/pgSQL_SwissKnife.conf"
+    source "$TEST_DIR/suite/modules/Setup.sh"
 
-    # Extract save_config function and run it
-    # We need PROFILES_NAME array
-    PROFILES_NAME=("test")
-
-    # Source the function from the script
-    # Note: save_config uses variables like CUSTOM_ENV_PATH, PROFILES_NAME etc.
-    source <(sed -n '/save_config() {/,/^}/p' modules/Setup.sh)
+    PROFILES_NAME=("Prod/Evil")
+    PROFILES_HOST=("localhost")
+    PROFILES_PORT=("5432")
+    PROFILES_ADMIN=("postgres")
+    PROFILES_DATA_DIR=("")
+    PROFILES_PSQL_VERS=("")
 
     save_config > /dev/null
 
-    local perms=$(stat -c "%a" "$CONFIG_FILE")
-    if [ "$perms" == "600" ]; then
-        echo "[PASS]: Setup.sh CONFIG_FILE created with 600"
-    else
-        echo "[FAIL]: Setup.sh CONFIG_FILE created with $perms"
+    local perms
+    perms="$(get_perms "$CONFIG_FILE")"
+    if [[ "$perms" != "600" ]]; then
+        echo "[FAIL]: CONFIG_FILE created with $perms (expected 600)"
         exit 1
     fi
-    rm -f "$CONFIG_FILE"
+    echo "[PASS]: Setup.sh CONFIG_FILE created with 600"
 }
 
-# Verify Security.sh report
-verify_security_report() {
-    echo "Verifying Security.sh report..."
-    export REPORT_FILE="tests/mock_report.txt"
-    rm -f "$REPORT_FILE"
+# 2. Verify REAL Security.sh: 600 perms, sanitized filename, no passwd hash leak, pg_stat_ssl, fails on conn error
+verify_security_module() {
+    echo "Verifying Security.sh..."
+    local PSQL_LOG="$TEST_DIR/sec_psql.log"
+    local FAIL_FLAG="$TEST_DIR/sec_fail"
 
-    # Mocking the pattern used in Security.sh
-    (
-        umask 077
-        {
-            echo "mock report"
-        } > "$REPORT_FILE" 2>&1
-    )
-
-    local perms=$(stat -c "%a" "$REPORT_FILE")
-    if [ "$perms" == "600" ]; then
-        echo "[PASS]: Security.sh REPORT_FILE created with 600"
-    else
-        echo "[FAIL]: Security.sh REPORT_FILE created with $perms"
-        exit 1
-    fi
-    rm -f "$REPORT_FILE"
-}
-
-verify_systemd_unit() {
-    echo "Verifying Systemd.sh unit creation..."
-    export UNIT_FILE="tests/mock_unit.service"
-    rm -f "$UNIT_FILE"
-
-    # Mocking the pattern used in Systemd.sh
-    (umask 077 && cat > "$UNIT_FILE") <<EOF
-[Unit]
-Description=Mock
+    cat << EOF > "$TEST_DIR/bin/psql"
+#!/bin/bash
+echo "\$*" >> "$PSQL_LOG"
+if [[ -f "$FAIL_FLAG" ]]; then
+    echo "psql: error: connection refused" >&2
+    exit 2
+fi
+if [[ "\$*" == *"SELECT usesuper FROM pg_user"* ]]; then
+    echo "t"
+    exit 0
+fi
+if [[ "\$*" == *"pg_stat_ssl"* ]]; then
+    echo "true"
+    exit 0
+fi
+if [[ "\$*" == *"passwd IS NULL"* ]]; then
+    exit 0
+fi
+echo "mock_result"
+exit 0
 EOF
+    chmod +x "$TEST_DIR/bin/psql"
 
-    local perms=$(stat -c "%a" "$UNIT_FILE")
-    if [ "$perms" == "600" ]; then
-        echo "[PASS]: Systemd.sh unit file created with 600"
-    else
-        echo "[FAIL]: Systemd.sh unit file created with $perms"
+    # Case A: Connection failure MUST fail with non-zero exit and create NO report
+    touch "$FAIL_FLAG"
+    if TARGET_PROFILE_IDX=0 bash "$TEST_DIR/suite/modules/Security.sh" >/dev/null 2>&1; then
+        echo "[FAIL]: Security.sh should have exited non-zero on connection failure"
         exit 1
     fi
-    rm -f "$UNIT_FILE"
-}
-
-verify_backup_dump() {
-    echo "Verifying Backup.sh dump creation..."
-    export DUMP_FILE="tests/mock_dump.sql"
-    export LOG_FILE="tests/mock_backup.log"
-    rm -f "$DUMP_FILE" "$LOG_FILE"
-
-    # Mocking the pattern used in Backup.sh
-    (
-        umask 077
-        echo "mock dump" > "$DUMP_FILE"
-        echo "mock log" > "$LOG_FILE"
-    )
-
-    local dperms=$(stat -c "%a" "$DUMP_FILE")
-    local lperms=$(stat -c "%a" "$LOG_FILE")
-
-    if [ "$dperms" == "600" ] && [ "$lperms" == "600" ]; then
-        echo "[PASS]: Backup.sh dump and log created with 600"
-    else
-        echo "[FAIL]: Backup.sh dump/log perms: $dperms / $lperms"
+    rm -f "$FAIL_FLAG"
+    if [[ -n "$(find "$TEST_DIR/suite/audits" -name "Audit_*.txt" 2>/dev/null)" ]]; then
+        echo "[FAIL]: Security.sh created a report despite connection failure"
         exit 1
     fi
-    rm -f "$DUMP_FILE" "$LOG_FILE"
+
+    # Case B: Successful run with unsafe profile name "Prod/Evil"
+    : > "$PSQL_LOG"
+    TARGET_PROFILE_IDX=0 bash "$TEST_DIR/suite/modules/Security.sh" >/dev/null
+
+    local REPORT
+    REPORT="$(find "$TEST_DIR/suite/audits" -maxdepth 1 -name "Audit_ProdEvil_*.txt" | head -n 1)"
+    if [[ -z "$REPORT" || ! -f "$REPORT" ]]; then
+        echo "[FAIL]: Sanitized audit report not found in audits/"
+        ls -la "$TEST_DIR/suite/audits"
+        exit 1
+    fi
+
+    local perms
+    perms="$(get_perms "$REPORT")"
+    if [[ "$perms" != "600" ]]; then
+        echo "[FAIL]: Audit report perms $perms (expected 600)"
+        exit 1
+    fi
+
+    # Ensure raw passwd column is NOT selected and ssl_is_used() is NOT called
+    if grep -qE "usecreaterole,[[:space:]]*passwd" "$PSQL_LOG"; then
+        echo "[FAIL]: Security.sh still selects raw passwd hashes from pg_shadow!"
+        exit 1
+    fi
+    if grep -q "ssl_is_used" "$PSQL_LOG"; then
+        echo "[FAIL]: Security.sh still calls optional ssl_is_used() instead of pg_stat_ssl!"
+        exit 1
+    fi
+    if ! grep -q "pg_stat_ssl" "$PSQL_LOG"; then
+        echo "[FAIL]: Security.sh did not query pg_stat_ssl!"
+        exit 1
+    fi
+    echo "[PASS]: Security.sh verified (600 perms, sanitized path, no hash leak, pg_stat_ssl, error propagation)"
 }
 
-# Run tests
-test_umask
+# 3. Verify REAL Backup.sh: 600 perms, deletes failed dump, exits non-zero on failure, safe per-DB retention
+verify_backup_module() {
+    echo "Verifying Backup.sh..."
+    local DUMP_FAIL="$TEST_DIR/dump_fail"
+
+    cat << 'EOF' > "$TEST_DIR/bin/psql"
+#!/bin/bash
+if [[ "$*" == *"SELECT datname FROM pg_database"* ]]; then
+    echo "db1"
+    exit 0
+fi
+exit 0
+EOF
+    cat << EOF > "$TEST_DIR/bin/pg_dump"
+#!/bin/bash
+if [[ -f "$DUMP_FAIL" ]]; then
+    echo "simulated pg_dump error" >&2
+    exit 1
+fi
+echo "VALID DUMP"
+exit 0
+EOF
+    cat << 'EOF' > "$TEST_DIR/bin/gzip"
+#!/bin/bash
+cat
+exit 0
+EOF
+    chmod +x "$TEST_DIR/bin/psql" "$TEST_DIR/bin/pg_dump" "$TEST_DIR/bin/gzip"
+
+    # Case A: Failed pg_dump MUST exit non-zero and NOT leave empty dump file
+    touch "$DUMP_FAIL"
+    if TARGET_PROFILE_IDX=0 bash "$TEST_DIR/suite/modules/Backup.sh" >/dev/null 2>&1; then
+        echo "[FAIL]: Backup.sh exited 0 despite pg_dump failure!"
+        exit 1
+    fi
+    rm -f "$DUMP_FAIL"
+    local LEFTOVER
+    LEFTOVER="$(find "$TEST_DIR/suite/backups/ProdEvil" -type f -name "*.sql*" 2>/dev/null | wc -l)"
+    if [[ "$LEFTOVER" -ne 0 ]]; then
+        echo "[FAIL]: Backup.sh left $LEFTOVER corrupt/empty dump file(s) after failure!"
+        exit 1
+    fi
+
+    # Case B: Per-DB retention keeps at least MIN_COPIES=2 even when all older files are >30 days old
+    mkdir -p "$TEST_DIR/suite/backups/ProdEvil"
+    touch -d "40 days ago" "$TEST_DIR/suite/backups/ProdEvil/20200101_0100_db1.sql.gz"
+    touch -d "39 days ago" "$TEST_DIR/suite/backups/ProdEvil/20200102_0100_db1.sql.gz"
+    touch -d "38 days ago" "$TEST_DIR/suite/backups/ProdEvil/20200103_0100_db1.sql.gz"
+    # Unrelated DB files (must NOT be deleted when db1 exceeds MIN_COPIES)
+    touch -d "40 days ago" "$TEST_DIR/suite/backups/ProdEvil/20200101_0100_otherdb.sql.gz"
+
+    TARGET_PROFILE_IDX=0 MIN_COPIES=2 RETENTION_DAYS=30 bash "$TEST_DIR/suite/modules/Backup.sh" >/dev/null
+
+    local DB1_COUNT
+    DB1_COUNT="$(find "$TEST_DIR/suite/backups/ProdEvil" -type f -name "*_db1.sql.gz" | wc -l)"
+    if [[ "$DB1_COUNT" -ne 2 ]]; then
+        echo "[FAIL]: Expected exactly 2 retained copies for db1, got $DB1_COUNT"
+        ls -la "$TEST_DIR/suite/backups/ProdEvil"
+        exit 1
+    fi
+    if [[ ! -f "$TEST_DIR/suite/backups/ProdEvil/20200101_0100_otherdb.sql.gz" ]]; then
+        echo "[FAIL]: Unrelated database backup was deleted!"
+        exit 1
+    fi
+
+    local NEWEST_DUMP perms
+    NEWEST_DUMP="$(find "$TEST_DIR/suite/backups/ProdEvil" -type f -name "*_db1.sql.gz" | sort | tail -n 1)"
+    perms="$(get_perms "$NEWEST_DUMP")"
+    if [[ "$perms" != "600" ]]; then
+        echo "[FAIL]: Backup dump perms $perms (expected 600)"
+        exit 1
+    fi
+    echo "[PASS]: Backup.sh verified (600 perms, failure cleanup & exit code, per-DB retention)"
+}
+
 verify_setup_save_config
-verify_security_report
-verify_systemd_unit
-verify_backup_dump
+verify_security_module
+verify_backup_module
 
 echo "All security verifications passed!"

@@ -131,9 +131,10 @@ run_test_case() {
     TARGET_PROFILE_IDX=0
     MOCK_INITDB_MISSING="false"
 
-    # Override BACKUP_DIR to keep repo clean
+    # Override BACKUP_DIR and SUITE_DIR to keep repo clean
+    SUITE_DIR="$TEST_DIR/suite"
     BACKUP_DIR="$TEST_DIR/backups"
-    mkdir -p "$BACKUP_DIR"
+    mkdir -p "$BACKUP_DIR" "$SUITE_DIR/logs"
 
     # Run Setup Function for this test
     if [[ -n "$SETUP_FUNC" ]]; then
@@ -141,11 +142,11 @@ run_test_case() {
     fi
 
     # Run create_instance
-    # Capture output
+    # Capture output (allow non-zero return codes for error test cases)
     if [[ -n "$INPUT_STREAM" ]]; then
-        OUTPUT=$(echo -e "$INPUT_STREAM" | create_instance 2>&1)
+        OUTPUT=$(echo -e "$INPUT_STREAM" | create_instance 2>&1) || true
     else
-        OUTPUT=$(create_instance 2>&1)
+        OUTPUT=$(create_instance 2>&1) || true
     fi
 
     # Assertions

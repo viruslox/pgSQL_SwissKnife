@@ -1,19 +1,15 @@
+# Runtime configuration & secrets
 pgSQL_SwissKnife.conf
 *.conf
 .pgpass
 
-pg_backups/
-pg_audits/
+# Runtime output directories
+config/
 backups/
 audits/
+logs/
 
+# Generated systemd units & logs
 *.service
 *.timer
-
-# Logs
 *.log
-logs/*
-!logs/.gitkeep
-
-config/*
-!config/.gitkeep

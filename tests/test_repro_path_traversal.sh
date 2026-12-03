@@ -95,10 +95,13 @@ resolve_tool() {
 }
 
 require_tool() {
-    return 0
+    resolve_tool "\$1"
 }
 
 require_tools() {
+    for t in "\$@"; do
+        resolve_tool "\$t"
+    done
     return 0
 }
 EOF

@@ -97,5 +97,15 @@ update_postgres_conf "$TEST_CONFIG" "quote_key" "'new_value'"
 
 assert_content "^quote_key = 'new_value'$" "$TEST_CONFIG" "Failed to update quoted value"
 
+# 7. Test: Update value with sed metacharacters (|, &, \)
+echo "Test 7: Updating with sed metacharacters (|, &, \)..."
+echo "meta_key = old" > "$TEST_CONFIG"
+update_postgres_conf "$TEST_CONFIG" "meta_key" "'a|b&c\\d'"
+
+if ! grep -Fq "meta_key = 'a|b&c\\d'" "$TEST_CONFIG"; then
+    echo "FAILED: Metacharacters corrupted value in update_postgres_conf"
+    cat "$TEST_CONFIG"
+    exit 1
+fi
 
 echo "All tests passed for update_postgres_conf!"

@@ -81,4 +81,30 @@ assert_grep "PROFILES_NAME\[1\]=\"ProfileTwo\"" "$CONFIG_FILE" "ProfileTwo missi
 assert_grep "PROFILES_HOST\[1\]=\"5.6.7.8\"" "$CONFIG_FILE" "Host 1 missing"
 assert_grep "PROFILES_PSQL_VERS\[1\]=\"/opt/bin\"" "$CONFIG_FILE" "PSQL Vers 1 missing"
 
+# Verification: Shell injection escaping when saving & re-sourcing config
+PWN_MARKER="$(mktemp -u)"
+PROFILES_NAME[2]="bad\$(touch ${PWN_MARKER})\"\`name"
+PROFILES_HOST[2]="localhost"
+PROFILES_PORT[2]="5432"
+PROFILES_ADMIN[2]="postgres"
+PROFILES_DATA_DIR[2]=""
+PROFILES_PSQL_VERS[2]=""
+
+save_config > /dev/null
+
+# Source in a subshell and verify no command executed and value round-trips identically
+(
+    unset PROFILES_NAME
+    source "$CONFIG_FILE"
+    if [[ -e "$PWN_MARKER" ]]; then
+        echo "FAILED: Shell injection executed during source!"
+        rm -f "$PWN_MARKER"
+        exit 1
+    fi
+    if [[ "${PROFILES_NAME[2]}" != "bad\$(touch ${PWN_MARKER})\"\`name" ]]; then
+        echo "FAILED: Escaped value did not round-trip properly: got '${PROFILES_NAME[2]}'"
+        exit 1
+    fi
+)
+
 echo "All verifications passed for save_config!"
