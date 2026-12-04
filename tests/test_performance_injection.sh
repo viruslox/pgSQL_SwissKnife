@@ -52,9 +52,7 @@ export TARGET_DB_NAME="$PAYLOAD"
 
 bash "$TEST_DIR/modules/Performance.sh" > /dev/null
 
-# Extract the SQL query passed to -c
-SQL_QUERY="$(awk 'found { print; exit } $0 == "-c" { found=1 }' "$LOG_FILE")"
-# Actually -c value is multi-line, so grab everything after the "-c" line
+# Extract the multi-line SQL query passed after -c
 SQL_QUERY="$(awk 'found { print } $0 == "-c" { found=1 }' "$LOG_FILE")"
 
 # Check 1: Payload MUST NOT appear inside the SQL query

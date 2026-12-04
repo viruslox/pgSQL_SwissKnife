@@ -113,8 +113,9 @@ touch "$BIN1" "$BIN2"
 chmod +x "$BIN1" "$BIN2"
 
 export MOCK_FIND_RESULTS="$BIN1 $BIN2"
+# sort -u -rV orders newest version first (multi2 at index 0, multi1 at index 1)
 get_bin_path 0 "multi" <<< "0"
-assert_ret_val "$BIN1" "Should select first binary from multiple results"
+assert_ret_val "$BIN2" "Should select newest version binary (multi2) at index 0"
 
 # Case 6: Not Found
 echo "Test Case 6: Not Found"

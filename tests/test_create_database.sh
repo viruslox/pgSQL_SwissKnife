@@ -129,26 +129,13 @@ echo "SUCCESS: Failed dump aborted DROP DATABASE."
 
 # Case 5: Fallback to psql (createdb missing)
 rm "$MOCK_BIN_DIR/createdb"
-# Ensure fallback search doesn't pick host createdb by masking PATH for this case
-OLD_PATH="$PATH"
-export PATH="$MOCK_BIN_DIR:/usr/bin:/bin"
-# Point profile directly and disable find_tool_candidates for createdb
-find_tool_candidates() { :; }
-# Also override command -v check by making createdb non-executable only if host has it
-if command -v createdb >/dev/null 2>&1; then
-    # Mock get_bin_path to return empty for createdb
-    orig_get_bin_path="$(declare -f get_bin_path)"
-    get_bin_path() {
-        if [[ "$2" == "createdb" ]]; then
-            RET_VAL=""
-            return 1
-        fi
-        eval "${orig_get_bin_path/get_bin_path/__orig_get_bin_path}"
-        __orig_get_bin_path "$@"
-    }
-fi
+get_bin_path() {
+    case "$2" in
+        createdb) RET_VAL=""; return 1 ;;
+        *) RET_VAL="$MOCK_BIN_DIR/$2"; return 0 ;;
+    esac
+}
 run_test_case "Fallback to psql" "\npsql_db"
-export PATH="$OLD_PATH"
 grep -q 'CREATE DATABASE "psql_db"' "$PSQL_LOG" || { echo "FAILED: psql CREATE DATABASE not called"; cat "$PSQL_LOG"; exit 1; }
 echo "SUCCESS: Fallback to psql worked."
 

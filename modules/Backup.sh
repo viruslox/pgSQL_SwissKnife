@@ -9,6 +9,17 @@ load_config
 DEFAULT_RETENTION_DAYS="${RETENTION_DAYS:-30}"
 DEFAULT_MIN_COPIES="${MIN_COPIES:-5}"
 
+if [[ ! "$DEFAULT_RETENTION_DAYS" =~ ^[0-9]+$ ]]; then
+    echo "[ERR]: Invalid RETENTION_DAYS '$DEFAULT_RETENTION_DAYS'. Must be a non-negative integer." >&2
+    exit 1
+fi
+if [[ ! "$DEFAULT_MIN_COPIES" =~ ^[0-9]+$ ]]; then
+    echo "[ERR]: Invalid MIN_COPIES '$DEFAULT_MIN_COPIES'. Must be a non-negative integer." >&2
+    exit 1
+fi
+DEFAULT_RETENTION_DAYS=$((10#$DEFAULT_RETENTION_DAYS))
+DEFAULT_MIN_COPIES=$((10#$DEFAULT_MIN_COPIES))
+
 # Profile Selection (before tool resolution so profile-specific PG bin path is honored)
 select_profile "Select Instance for Backup" || exit 1
 if declare -F apply_profile_bin_path >/dev/null; then
@@ -49,7 +60,7 @@ BACKUP_DIR="${BACKUP_ROOT}/${SAFE_NAME}"
 LOGS_DIR="${ABS_SUITE_DIR}/logs"
 mkdir -p "$BACKUP_DIR" "$LOGS_DIR"
 
-TIMESTAMP="$(date +%Y%m%d_%H%M)"
+TIMESTAMP="$(date +%Y%m%d_%H%M%S)"
 
 echo "=== Starting Backup Strategy: $PROFILE_NAME ==="
 echo "Target Dir: $BACKUP_DIR"
@@ -115,8 +126,18 @@ perform_backup() {
 }
 export -f perform_backup
 
-# Run backups in parallel (auto-detect jobs)
-JOBS="$(nproc 2>/dev/null || echo 4)"
+# Run backups in parallel (capped by default to avoid overloading PG server; override with BACKUP_JOBS)
+if [[ -n "${BACKUP_JOBS:-}" ]]; then
+    if [[ ! "$BACKUP_JOBS" =~ ^[1-9][0-9]*$ ]]; then
+        echo "[ERR]: Invalid BACKUP_JOBS '$BACKUP_JOBS'. Must be a positive integer." >&2
+        exit 1
+    fi
+    JOBS="$BACKUP_JOBS"
+else
+    CPU_COUNT="$(nproc 2>/dev/null || echo 4)"
+    JOBS=$(( CPU_COUNT > 4 ? 4 : CPU_COUNT ))
+fi
+
 BACKUP_FAILED=0
 if ! printf '%s\n' "$DB_LIST" | xargs -r -d '\n' -P "$JOBS" -I {} bash -c 'perform_backup "$@"' _ {}; then
     BACKUP_FAILED=1
@@ -124,15 +145,23 @@ fi
 
 echo "--- Checking Retention Policy (Per-Database) ---"
 
+# Exact timestamp globs (YYYYMMDD_HHMM and YYYYMMDD_HHMMSS) prevent suffix collisions (e.g. 'app' matching 'my_app')
+TS_MIN='[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]_[0-9][0-9][0-9][0-9]'
+TS_SEC="${TS_MIN}[0-9][0-9]"
+
 # Per-database retention: always keep at least DEFAULT_MIN_COPIES newest valid backups per DB,
 # and among older copies delete only those older than DEFAULT_RETENTION_DAYS.
 while IFS= read -r DB; do
     [[ -z "$DB" ]] && continue
     SAFE_DB="$(safe_db_filename "$DB")"
 
-    # List backup files for this database sorted newest-first by mtime/name
     mapfile -t DB_FILES < <(
-        find "$BACKUP_DIR" -maxdepth 1 -type f \( -name "*_${SAFE_DB}.sql" -o -name "*_${SAFE_DB}.sql.gz" \) -printf '%T@ %p\n' 2>/dev/null \
+        find "$BACKUP_DIR" -maxdepth 1 -type f \( \
+            -name "${TS_MIN}_${SAFE_DB}.sql" -o \
+            -name "${TS_MIN}_${SAFE_DB}.sql.gz" -o \
+            -name "${TS_SEC}_${SAFE_DB}.sql" -o \
+            -name "${TS_SEC}_${SAFE_DB}.sql.gz" \
+        \) -printf '%T@ %p\n' 2>/dev/null \
             | sort -rn \
             | cut -d' ' -f2-
     )
@@ -147,7 +176,6 @@ while IFS= read -r DB; do
     CLEANED_COUNT=0
     for ((i = DEFAULT_MIN_COPIES; i < TOTAL_FILES; i++)); do
         CANDIDATE="${DB_FILES[$i]}"
-        # Check if this excess candidate is older than DEFAULT_RETENTION_DAYS
         if [[ -n "$(find "$CANDIDATE" -maxdepth 0 -mtime +"$DEFAULT_RETENTION_DAYS" -print 2>/dev/null)" ]]; then
             if rm -f "$CANDIDATE"; then
                 CLEANED_COUNT=$((CLEANED_COUNT + 1))

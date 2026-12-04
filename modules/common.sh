@@ -142,7 +142,7 @@ find_tool_candidates() {
         return 0
     fi
 
-    find "${SEARCH_DIRS[@]}" -maxdepth 1 -name "$TOOL_NAME" \( -type f -o -type l \) -executable 2>/dev/null | sort -u
+    find "${SEARCH_DIRS[@]}" -maxdepth 1 -name "$TOOL_NAME" \( -type f -o -type l \) -executable 2>/dev/null | sort -u -rV
 }
 
 # Resolves a tool and sets a global variable BIN_<NAME>
@@ -237,9 +237,19 @@ select_profile() {
 # Resolve DB_HOST to local Unix socket directory when using Peer Auth
 resolve_socket_host() {
     local P_IDX="${1:-$IDX}"
-    if [[ -z "${PGPASSWORD:-}" && -n "${PROFILES_DATA_DIR[$P_IDX]:-}" ]]; then
+    local DATA_DIR="${PROFILES_DATA_DIR[$P_IDX]:-}"
+    if [[ -z "${PGPASSWORD:-}" && -n "$DATA_DIR" ]]; then
         if [[ "$DB_HOST" == "localhost" || "$DB_HOST" == "127.0.0.1" || "$DB_HOST" == "::1" ]]; then
-            DB_HOST="${PROFILES_DATA_DIR[$P_IDX]}"
+            local SOCKET_DIR="$DATA_DIR"
+            # If postmaster.pid is readable, line 5 contains the real unix_socket_directories path
+            if [[ -r "${DATA_DIR}/postmaster.pid" ]]; then
+                local PID_SOCK
+                PID_SOCK="$(sed -n '5p' "${DATA_DIR}/postmaster.pid" 2>/dev/null || true)"
+                if [[ -n "$PID_SOCK" && -d "$PID_SOCK" ]]; then
+                    SOCKET_DIR="$PID_SOCK"
+                fi
+            fi
+            DB_HOST="$SOCKET_DIR"
             echo "[INFO]: Switching to Socket Connection for Peer Auth: $DB_HOST"
         fi
     fi
@@ -266,11 +276,11 @@ setup_connection() {
 }
 
 get_database_list() {
-    # Fetches list of all non-template databases
+    # Fetches list of all connectable non-template databases
     # Requires variables: BIN_PSQL, DB_HOST, DB_PORT, DB_USER
     local LIST ERR_OUT ERR_FILE STATUS
     ERR_FILE="$(mktemp)"
-    LIST=$("$BIN_PSQL" -h "$DB_HOST" -p "$DB_PORT" -U "$DB_USER" -d postgres -t -A -c "SELECT datname FROM pg_database WHERE datistemplate = false;" 2>"$ERR_FILE")
+    LIST=$("$BIN_PSQL" -h "$DB_HOST" -p "$DB_PORT" -U "$DB_USER" -d postgres -t -A -c "SELECT datname FROM pg_database WHERE datistemplate = false AND datallowconn = true;" 2>"$ERR_FILE")
     STATUS=$?
     ERR_OUT="$(cat "$ERR_FILE")"
     rm -f "$ERR_FILE"

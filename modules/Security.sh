@@ -27,7 +27,7 @@ setup_connection
 
 # Verify connectivity & superuser privilege BEFORE creating the report file
 ERR_FILE="$(mktemp)"
-IS_SUPER=$("$BIN_PSQL" -h "$DB_HOST" -p "$DB_PORT" -U "$DB_USER" -d postgres -t -A -c "SELECT usesuper FROM pg_user WHERE usename = current_user;" 2>"$ERR_FILE")
+IS_SUPER=$("$BIN_PSQL" -h "$DB_HOST" -p "$DB_PORT" -U "$DB_USER" -d postgres -t -A -c "SELECT rolsuper FROM pg_roles WHERE rolname = current_user;" 2>"$ERR_FILE")
 CONN_STATUS=$?
 CONN_ERR="$(cat "$ERR_FILE")"
 rm -f "$ERR_FILE"
@@ -64,15 +64,19 @@ AUDIT_FAILED=0
     if [[ "$IS_SUPER" == "t" ]]; then
         echo "[PRIVILEGE]: Connected as SUPERUSER. Full audit enabled."
     else
-        echo "[PRIVILEGE]: Connected as STANDARD user. Some checks (pg_shadow) will be skipped."
+        echo "[PRIVILEGE]: Connected as STANDARD user. Some checks (pg_authid, pg_hba_file_rules) will be skipped."
     fi
     echo ""
 
-    # 2. Version & SSL (uses built-in pg_stat_ssl instead of optional sslinfo extension)
+    # 2. Version & SSL (uses built-in pg_stat_ssl; Unix socket connections never use TLS)
     echo "--- Server Information ---"
     "$BIN_PSQL" -h "$DB_HOST" -p "$DB_PORT" -U "$DB_USER" -d postgres -c "SELECT version();" || AUDIT_FAILED=1
-    SSL_STATUS="$("$BIN_PSQL" -h "$DB_HOST" -p "$DB_PORT" -U "$DB_USER" -d postgres -t -A -c "SELECT COALESCE((SELECT ssl::text FROM pg_stat_ssl WHERE pid = pg_backend_pid()), 'unknown');" 2>/dev/null || echo "unknown")"
-    echo "SSL Active: ${SSL_STATUS}"
+    if [[ "$DB_HOST" == /* ]]; then
+        echo "SSL Active: N/A (local Unix socket connection)"
+    else
+        SSL_STATUS="$("$BIN_PSQL" -h "$DB_HOST" -p "$DB_PORT" -U "$DB_USER" -d postgres -t -A -c "SELECT COALESCE((SELECT ssl::text FROM pg_stat_ssl WHERE pid = pg_backend_pid()), 'unknown');" 2>/dev/null || echo "unknown")"
+        echo "SSL Active: ${SSL_STATUS}"
+    fi
     echo ""
 
     # 3. Critical Settings
@@ -83,34 +87,46 @@ AUDIT_FAILED=0
         WHERE name IN ('listen_addresses', 'port', 'max_connections', 'log_connections', 'password_encryption', 'ssl');" || AUDIT_FAILED=1
     echo ""
 
-    # 4. Superuser List (NEVER export password hashes into audit reports)
+    # 4. Superuser List (uses pg_authid/pg_roles; NEVER exports password hashes)
     echo "--- List of Superusers (High Risk) ---"
     if [[ "$IS_SUPER" == "t" ]]; then
         "$BIN_PSQL" -h "$DB_HOST" -p "$DB_PORT" -U "$DB_USER" -d postgres -c "
-            SELECT usename, usecreatedb, usecreaterole, (passwd IS NOT NULL) AS has_password
-            FROM pg_shadow
-            WHERE usesuper = true;" || AUDIT_FAILED=1
+            SELECT rolname, rolcreatedb, rolcreaterole, rolcanlogin, (rolpassword IS NOT NULL) AS has_password
+            FROM pg_authid
+            WHERE rolsuper = true;" || AUDIT_FAILED=1
     else
-        echo "[WARN]: Cannot read pg_shadow (Permission Denied). Listing from pg_user:"
+        echo "[WARN]: Cannot read pg_authid (Permission Denied). Listing from pg_roles:"
         "$BIN_PSQL" -h "$DB_HOST" -p "$DB_PORT" -U "$DB_USER" -d postgres -c "
-            SELECT usename, usesuper
-            FROM pg_user
-            WHERE usesuper = true;" || AUDIT_FAILED=1
+            SELECT rolname, rolsuper, rolcreatedb, rolcreaterole, rolcanlogin
+            FROM pg_roles
+            WHERE rolsuper = true;" || AUDIT_FAILED=1
     fi
     echo ""
 
-    # 5. Empty Passwords (Superuser Only)
-    echo "--- Users with NULL Passwords ---"
+    # 5. Password Posture (NULL & legacy MD5 hashes - Superuser Only)
+    echo "--- Login Roles Password Posture ---"
     if [[ "$IS_SUPER" == "t" ]]; then
-        if NULL_PASS="$("$BIN_PSQL" -h "$DB_HOST" -p "$DB_PORT" -U "$DB_USER" -d postgres -t -A -c "SELECT usename FROM pg_shadow WHERE passwd IS NULL;")"; then
+        if NULL_PASS="$("$BIN_PSQL" -h "$DB_HOST" -p "$DB_PORT" -U "$DB_USER" -d postgres -t -A -c "SELECT rolname FROM pg_authid WHERE rolcanlogin = true AND rolpassword IS NULL;")"; then
             if [[ -z "$NULL_PASS" ]]; then
-                echo "[PASS]: No users found with null passwords."
+                echo "[PASS]: All login roles have a password hash set."
             else
-                echo "[FAIL]: The following users have NO password:"
+                echo "[INFO]: Login roles with NULL password (normal for local peer auth; cannot authenticate via password):"
                 echo "$NULL_PASS"
             fi
         else
-            echo "[ERR]: Failed to query pg_shadow for null passwords."
+            echo "[ERR]: Failed to query pg_authid for null passwords."
+            AUDIT_FAILED=1
+        fi
+
+        if MD5_ROLES="$("$BIN_PSQL" -h "$DB_HOST" -p "$DB_PORT" -U "$DB_USER" -d postgres -t -A -c "SELECT rolname FROM pg_authid WHERE rolcanlogin = true AND rolpassword LIKE 'md5%';")"; then
+            if [[ -z "$MD5_ROLES" ]]; then
+                echo "[PASS]: No login roles using legacy MD5 password hashes."
+            else
+                echo "[WARN]: Login roles still using legacy MD5 hashes (migrate to scram-sha-256):"
+                echo "$MD5_ROLES"
+            fi
+        else
+            echo "[ERR]: Failed to query pg_authid for MD5 hashes."
             AUDIT_FAILED=1
         fi
     else
@@ -118,10 +134,32 @@ AUDIT_FAILED=0
     fi
     echo ""
 
-    # 6. Database List & Owner
+    # 6. Trust Rules in pg_hba.conf (Superuser Only)
+    echo "--- pg_hba.conf 'trust' Authentication Rules ---"
+    if [[ "$IS_SUPER" == "t" ]]; then
+        if TRUST_RULES="$("$BIN_PSQL" -h "$DB_HOST" -p "$DB_PORT" -U "$DB_USER" -d postgres -t -A -c "
+            SELECT line_number || ': ' || type || ' db=' || array_to_string(database, ',') || ' user=' || array_to_string(user_name, ',') || ' addr=' || COALESCE(address, 'local')
+            FROM pg_hba_file_rules
+            WHERE auth_method = 'trust';")"; then
+            if [[ -z "$TRUST_RULES" ]]; then
+                echo "[PASS]: No 'trust' authentication rules found in pg_hba.conf."
+            else
+                echo "[WARN]: The following pg_hba.conf rules allow passwordless 'trust' authentication:"
+                echo "$TRUST_RULES"
+            fi
+        else
+            echo "[ERR]: Failed to query pg_hba_file_rules."
+            AUDIT_FAILED=1
+        fi
+    else
+        echo "[SKIP]: Requires Superuser privileges."
+    fi
+    echo ""
+
+    # 7. Database List & Owner
     echo "--- Databases & Owners ---"
     "$BIN_PSQL" -h "$DB_HOST" -p "$DB_PORT" -U "$DB_USER" -d postgres -c "
-        SELECT datname, pg_catalog.pg_get_userbyid(datdba) AS owner, pg_encoding_to_char(encoding) AS encoding
+        SELECT datname, pg_catalog.pg_get_userbyid(datdba) AS owner, pg_encoding_to_char(encoding) AS encoding, datallowconn
         FROM pg_database
         WHERE datistemplate = false;" || AUDIT_FAILED=1
     echo ""

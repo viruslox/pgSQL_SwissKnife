@@ -64,9 +64,10 @@ if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
       END
     FROM pg_statio_user_tables;
     SELECT '---SEPARATOR---';
-    SELECT 'Active: ' || count(*) || ' / Max: ' || current_setting('max_connections')
-    FROM pg_stat_activity
-    WHERE state = 'active';
+    SELECT 'Active: ' || count(*) FILTER (WHERE state = 'active' AND pid <> pg_backend_pid())
+        || ' | Total: ' || count(*)
+        || ' / Max: ' || current_setting('max_connections')
+    FROM pg_stat_activity;
     SELECT '---SEPARATOR---';
     SELECT pid || ' | ' || usename || ' | ' || (now() - query_start)::text || ' | '
         || regexp_replace(left(query, 80), E'[\\n\\r]+', ' ', 'g')

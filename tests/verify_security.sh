@@ -62,7 +62,7 @@ if [[ -f "$FAIL_FLAG" ]]; then
     echo "psql: error: connection refused" >&2
     exit 2
 fi
-if [[ "\$*" == *"SELECT usesuper FROM pg_user"* ]]; then
+if [[ "\$*" == *"SELECT rolsuper FROM pg_roles"* ]]; then
     echo "t"
     exit 0
 fi
@@ -70,7 +70,7 @@ if [[ "\$*" == *"pg_stat_ssl"* ]]; then
     echo "true"
     exit 0
 fi
-if [[ "\$*" == *"passwd IS NULL"* ]]; then
+if [[ "\$*" == *"rolpassword IS NULL"* || "\$*" == *"LIKE 'md5%'"* || "\$*" == *"pg_hba_file_rules"* ]]; then
     exit 0
 fi
 echo "mock_result"
@@ -109,9 +109,9 @@ EOF
         exit 1
     fi
 
-    # Ensure raw passwd column is NOT selected and ssl_is_used() is NOT called
-    if grep -qE "usecreaterole,[[:space:]]*passwd" "$PSQL_LOG"; then
-        echo "[FAIL]: Security.sh still selects raw passwd hashes from pg_shadow!"
+    # Ensure raw password hashes are NOT selected, pg_shadow.usecreaterole is NOT used, and ssl_is_used() is NOT called
+    if grep -qE "usecreaterole|rolcanlogin,[[:space:]]*rolpassword[[:space:]]+FROM" "$PSQL_LOG"; then
+        echo "[FAIL]: Security.sh uses invalid usecreaterole or selects raw password hashes!"
         exit 1
     fi
     if grep -q "ssl_is_used" "$PSQL_LOG"; then
@@ -122,7 +122,11 @@ EOF
         echo "[FAIL]: Security.sh did not query pg_stat_ssl!"
         exit 1
     fi
-    echo "[PASS]: Security.sh verified (600 perms, sanitized path, no hash leak, pg_stat_ssl, error propagation)"
+    if ! grep -q "pg_hba_file_rules" "$PSQL_LOG"; then
+        echo "[FAIL]: Security.sh did not check pg_hba_file_rules for trust rules!"
+        exit 1
+    fi
+    echo "[PASS]: Security.sh verified (600 perms, sanitized path, no hash leak, pg_stat_ssl, pg_hba_file_rules, error propagation)"
 }
 
 # 3. Verify REAL Backup.sh: 600 perms, deletes failed dump, exits non-zero on failure, safe per-DB retention
@@ -173,13 +177,14 @@ EOF
     touch -d "40 days ago" "$TEST_DIR/suite/backups/ProdEvil/20200101_0100_db1.sql.gz"
     touch -d "39 days ago" "$TEST_DIR/suite/backups/ProdEvil/20200102_0100_db1.sql.gz"
     touch -d "38 days ago" "$TEST_DIR/suite/backups/ProdEvil/20200103_0100_db1.sql.gz"
-    # Unrelated DB files (must NOT be deleted when db1 exceeds MIN_COPIES)
+    # Unrelated DB files, INCLUDING suffix-colliding name 'my_db1' (must NOT match 'db1'!)
     touch -d "40 days ago" "$TEST_DIR/suite/backups/ProdEvil/20200101_0100_otherdb.sql.gz"
+    touch -d "40 days ago" "$TEST_DIR/suite/backups/ProdEvil/20200101_0100_my_db1.sql.gz"
 
     TARGET_PROFILE_IDX=0 MIN_COPIES=2 RETENTION_DAYS=30 bash "$TEST_DIR/suite/modules/Backup.sh" >/dev/null
 
     local DB1_COUNT
-    DB1_COUNT="$(find "$TEST_DIR/suite/backups/ProdEvil" -type f -name "*_db1.sql.gz" | wc -l)"
+    DB1_COUNT="$(find "$TEST_DIR/suite/backups/ProdEvil" -type f -name "[0-9]*_db1.sql.gz" | grep -v "my_db1" | wc -l)"
     if [[ "$DB1_COUNT" -ne 2 ]]; then
         echo "[FAIL]: Expected exactly 2 retained copies for db1, got $DB1_COUNT"
         ls -la "$TEST_DIR/suite/backups/ProdEvil"
@@ -187,6 +192,10 @@ EOF
     fi
     if [[ ! -f "$TEST_DIR/suite/backups/ProdEvil/20200101_0100_otherdb.sql.gz" ]]; then
         echo "[FAIL]: Unrelated database backup was deleted!"
+        exit 1
+    fi
+    if [[ ! -f "$TEST_DIR/suite/backups/ProdEvil/20200101_0100_my_db1.sql.gz" ]]; then
+        echo "[FAIL]: Suffix-colliding database backup (my_db1) was erroneously deleted by db1 retention!"
         exit 1
     fi
 

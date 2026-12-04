@@ -17,15 +17,11 @@ echo -e '#!/bin/bash\nexit 0' > "$MOCK_BIN_DIR/pg_dump"
 echo -e '#!/bin/bash\ncat' > "$MOCK_BIN_DIR/gzip"
 chmod +x "$MOCK_BIN_DIR"/*
 
-# Setup Modules
+# Setup Modules (independent of current working directory)
+REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 MODULES_DIR="$TEST_DIR/modules"
 mkdir -p "$MODULES_DIR"
-
-if [ -f "../modules/Backup.sh" ]; then
-    cp "../modules/Backup.sh" "$MODULES_DIR/"
-else
-    cp "modules/Backup.sh" "$MODULES_DIR/"
-fi
+cp "$REPO_DIR/modules/Backup.sh" "$MODULES_DIR/"
 
 # Mock common.sh
 cat << 'EOF' > "$MODULES_DIR/common.sh"

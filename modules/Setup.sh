@@ -64,8 +64,9 @@ cleanup_started_dbs() {
         return
     fi
 
-    # Skip interactive prompt if stdin is not a terminal
+    # Skip interactive prompt if stdin is not a terminal, but warn user
     if [[ ! -t 0 ]]; then
+        echo "[NOTICE]: ${#STARTED_DBS[@]} local database(s) started by this session were left running (non-interactive shell)." >&2
         return
     fi
 
@@ -361,10 +362,20 @@ update_conffile() {
 
     read -r -p "Profile Name [${CUR_NAME}]: " VAL
     VAL="${VAL:-$CUR_NAME}"
-    if [[ -z "$VAL" || -z "$(sanitize_profile_name "$VAL")" ]]; then
+    local NEW_SAFE_NAME
+    NEW_SAFE_NAME="$(sanitize_profile_name "$VAL")"
+    if [[ -z "$VAL" || -z "$NEW_SAFE_NAME" ]]; then
         echo "[ERR]: Profile name must contain at least one alphanumeric character." >&2
         return 1
     fi
+    # Reject sanitized-name collisions with other profiles (backup dir / systemd unit name)
+    local other_i
+    for other_i in "${!PROFILES_NAME[@]}"; do
+        if [[ "$other_i" != "$IDX" && "$(sanitize_profile_name "${PROFILES_NAME[$other_i]}")" == "$NEW_SAFE_NAME" ]]; then
+            echo "[ERR]: Profile name '$VAL' collides with existing profile '${PROFILES_NAME[$other_i]}' (sanitized: '$NEW_SAFE_NAME')." >&2
+            return 1
+        fi
+    done
     local NEW_NAME="$VAL"
 
     read -r -p "DB Host/IP [${CUR_HOST}]: " VAL
@@ -510,19 +521,6 @@ create_instance() {
         TMP_CONF="$(mktemp)"
         awk '!/^[[:space:]]*#/ && !/^[[:space:]]*$/' "$CONF_FILE" > "$TMP_CONF" && mv "$TMP_CONF" "$CONF_FILE"
 
-        # Relocate system paths (/var, /run, /tmp) safely to target directory
-        TMP_CONF="$(mktemp)"
-        TARGET_DIR="$TARGET_DIR" awk '
-            BEGIN { td = ENVIRON["TARGET_DIR"] }
-            {
-                gsub(/\x27\/var/, "\x27" td "/var")
-                gsub(/\x27\/run/, "\x27" td "/run")
-                gsub(/\x27\/tmp/, "\x27" td "/tmp")
-                print
-            }
-        ' "$CONF_FILE" > "$TMP_CONF" && mv "$TMP_CONF" "$CONF_FILE"
-        mkdir -p "$TARGET_DIR/var" "$TARGET_DIR/run" "$TARGET_DIR/tmp"
-
         # Apply custom settings (Idempotent)
         update_postgres_conf "$CONF_FILE" "port" "${PROFILES_PORT[$IDX]}"
         update_postgres_conf "$CONF_FILE" "unix_socket_directories" "'$TARGET_DIR'"
@@ -659,8 +657,12 @@ create_user() {
     local TGT_PASS
     IFS= read -rs -p "Enter Password for $TGT_USER: " TGT_PASS
     echo ""
+    if [[ -z "$TGT_PASS" ]]; then
+        echo "[ERR]: Password cannot be empty." >&2
+        return 1
+    fi
 
-    local GRANT_OPT TGT_DB_GRANT=""
+    local GRANT_OPT TGT_DB_GRANT="" GRANT_LEVEL="1"
     read -r -p "Do you want to grant access to a specific database? [y/N]: " GRANT_OPT
 
     if [[ "$GRANT_OPT" =~ ^[Yy]$ ]]; then
@@ -677,10 +679,19 @@ create_user() {
         fi
 
         read -r -p "Enter Database to grant access to: " TGT_DB_GRANT
+        if [[ -n "$TGT_DB_GRANT" ]]; then
+            echo "Access level:"
+            echo "  1) Read-Write (CONNECT, public USAGE+CREATE, CRUD on existing & future tables) [default]"
+            echo "  2) Read-Only  (CONNECT, public USAGE, SELECT on existing & future tables)"
+            echo "  3) Full       (ALL PRIVILEGES on database, schema public, existing & future objects)"
+            read -r -p "Select access level [1]: " GRANT_LEVEL || true
+            GRANT_LEVEL="${GRANT_LEVEL:-1}"
+        fi
     fi
 
-    # Escape Password (single quotes)
-    local ESCAPED_PASS="${TGT_PASS//\'/''}"
+    # Escape Password (single quotes -> doubled single quotes for SQL string literal)
+    local SQ="'"
+    local ESCAPED_PASS="${TGT_PASS//"$SQ"/"$SQ$SQ"}"
 
     # Check existence
     local USER_EXISTS
@@ -719,9 +730,41 @@ create_user() {
             return 1
         fi
 
+        local GRANT_SQL=""
+        case "$GRANT_LEVEL" in
+            2)
+                GRANT_SQL="
+GRANT CONNECT ON DATABASE \"${TGT_DB_GRANT}\" TO \"${TGT_USER}\";
+GRANT USAGE ON SCHEMA public TO \"${TGT_USER}\";
+GRANT SELECT ON ALL TABLES IN SCHEMA public TO \"${TGT_USER}\";
+ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT ON TABLES TO \"${TGT_USER}\";
+"
+                ;;
+            3)
+                GRANT_SQL="
+GRANT ALL PRIVILEGES ON DATABASE \"${TGT_DB_GRANT}\" TO \"${TGT_USER}\";
+GRANT ALL ON SCHEMA public TO \"${TGT_USER}\";
+GRANT ALL PRIVILEGES ON ALL TABLES IN SCHEMA public TO \"${TGT_USER}\";
+GRANT ALL PRIVILEGES ON ALL SEQUENCES IN SCHEMA public TO \"${TGT_USER}\";
+ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT ALL PRIVILEGES ON TABLES TO \"${TGT_USER}\";
+ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT ALL PRIVILEGES ON SEQUENCES TO \"${TGT_USER}\";
+"
+                ;;
+            *)
+                GRANT_SQL="
+GRANT CONNECT, TEMP ON DATABASE \"${TGT_DB_GRANT}\" TO \"${TGT_USER}\";
+GRANT USAGE, CREATE ON SCHEMA public TO \"${TGT_USER}\";
+GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO \"${TGT_USER}\";
+GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO \"${TGT_USER}\";
+ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO \"${TGT_USER}\";
+ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT USAGE, SELECT ON SEQUENCES TO \"${TGT_USER}\";
+"
+                ;;
+        esac
+
         echo "[INFO]: Granting privileges on $TGT_DB_GRANT..."
         "$CUR_PSQL" -v ON_ERROR_STOP=1 -h "$DB_HOST" -p "${PROFILES_PORT[$IDX]}" -U "${PROFILES_ADMIN[$IDX]}" -d "$TGT_DB_GRANT" \
-            -c "GRANT ALL PRIVILEGES ON DATABASE \"$TGT_DB_GRANT\" TO \"$TGT_USER\"; GRANT USAGE ON SCHEMA public TO \"$TGT_USER\";"
+            -c "$GRANT_SQL"
     fi
 }
 

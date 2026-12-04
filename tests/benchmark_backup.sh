@@ -56,10 +56,11 @@ PROFILES_DATA_DIR=("$TEST_DIR/data")
 PROFILES_PSQL_VERS=("")
 EOF
 
-# Copy modules to the test dir
+# Copy modules to the test dir (independent of current working directory)
+REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 MODULES_DIR="$TEST_DIR/modules"
 mkdir -p "$MODULES_DIR"
-cp -r modules/* "$MODULES_DIR/"
+cp -r "$REPO_DIR/modules/"* "$MODULES_DIR/"
 
 # Create logs directory
 mkdir -p "$TEST_DIR/logs"

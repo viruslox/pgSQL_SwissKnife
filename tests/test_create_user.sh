@@ -94,21 +94,23 @@ PROFILES_PSQL_VERS=("$MOCK_BIN_DIR")
 
 TARGET_PROFILE_IDX=0
 
-echo "--- Test Case 1: Create New User ---"
+echo "--- Test Case 1: Create New User (with single quote in password + Read-Write grant) ---"
 rm -f "$MOCK_LOG" "$MOCK_USER_EXISTS"
 
 (
     echo "adminpass"
     echo "newuser"
-    echo "newuserpass"
+    echo "new'userpass"
     echo "y"
     echo "testdb"
+    echo "1"
 ) | create_user
 
-# Password SQL must be passed via STDIN, never in CLI argv (ps aux safety)
-assert_grep 'STDIN: CREATE USER "newuser" WITH PASSWORD '\''newuserpass'\'';' "$MOCK_LOG" "CREATE USER not passed via stdin"
-assert_no_grep "CALLED:.*newuserpass" "$MOCK_LOG" "Password leaked into psql argv!"
-assert_grep 'CALLED: psql.*GRANT ALL PRIVILEGES ON DATABASE "testdb"' "$MOCK_LOG" "GRANT PRIVILEGES not called correctly"
+# Password SQL must be passed via STDIN with doubled single quote, never in CLI argv (ps aux safety)
+assert_grep 'STDIN: CREATE USER "newuser" WITH PASSWORD '\''new'\'''\''userpass'\'';' "$MOCK_LOG" "CREATE USER with escaped quote not passed via stdin"
+assert_no_grep "CALLED:.*userpass" "$MOCK_LOG" "Password leaked into psql argv!"
+assert_grep 'GRANT CONNECT, TEMP ON DATABASE "testdb" TO "newuser";' "$MOCK_LOG" "GRANT CONNECT not called correctly"
+assert_grep 'ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO "newuser";' "$MOCK_LOG" "ALTER DEFAULT PRIVILEGES not called"
 assert_grep "ENV: PGPASSWORD=adminpass" "$MOCK_LOG" "PGPASSWORD not set correctly"
 
 echo "SUCCESS: Test Case 1 Passed."
